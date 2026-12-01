@@ -186,6 +186,7 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
          "登记编号": "SCOR-0004", "负责人": "郑裁判",
          "生效版本": "v1.0", "备注说明": "跳水成绩待录入"},
     ],
+    "score_correction": [],
     "ranking": [
         {"id": 1, "status": "已确认", "pending": False, "abnormal": False,
          "计算依据": "男子100米", "排名规则": "王飞人",

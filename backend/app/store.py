@@ -35,10 +35,14 @@ class Store:
     def edit(self, module):
         active = self.active.get()
         if active:
-            # Reentrant: use existing DB connection for nested edits
-            db, _current, _records = active
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            # Reentrant: use existing DB connection for nested edits.
+            db = active[0]
+            snapshots = active[3]
+            # 同一事务中已经写入过该模块时，复用其最新快照，避免读到外层事务前的旧数据
+            cached = active[3].get(module)
+            records = cached if cached is not None else self.read(db, module)
+            active[3][module] = records
+            token = self.active.set((db, module, records, active[3]))
             try:
                 yield
                 db.execute(
@@ -51,7 +55,8 @@ class Store:
             with closing(self.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 records = self.read(db, module)
-                token = self.active.set((db, module, records))
+                snapshots = {module: records}
+                token = self.active.set((db, module, records, snapshots))
                 try:
                     yield
                     db.execute(
@@ -74,13 +79,29 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, current, records, snapshots = active
+            if module == current:
+                return records
+            if module in snapshots:
+                return snapshots[module]
+            fresh = self.read(db, module)
+            snapshots[module] = fresh
+            return fresh
         with closing(self.connect()) as db:
             return self.read(db, module)
 
     def cross_read(self, module: str) -> list[dict[str, Any]]:
-        """跨模块只读查询：读取任意模块的全部记录，不依赖事务上下文。"""
+        """跨模块只读查询：读取任意模块的全部记录，不依赖事务上下文。
+
+        在活跃事务内读取时复用同一连接与事务快照，保证能看到本事务尚未提交的写入；
+        事务外则打开独立连接读取已提交数据。
+        """
+        active = self.active.get()
+        if active:
+            db, _current, _records, snapshots = active
+            if module not in snapshots:
+                snapshots[module] = self.read(db, module)
+            return snapshots[module]
         with closing(self.connect()) as db:
             return self.read(db, module)
 
@@ -307,11 +328,12 @@ class Store:
         """将 records 写入某个模块，使用当前活跃事务。"""
         active = self.active.get()
         if active:
-            db, _, _ = active
+            db = active[0]
             db.execute(
                 "UPDATE modules SET records=? WHERE name=?",
                 (json.dumps(records, ensure_ascii=False), module),
             )
+            active[3][module] = records
         else:
             with closing(self.connect()) as db, db:
                 db.execute(
@@ -323,7 +345,9 @@ class Store:
         """通过活跃事务连接读取模块当前数据。"""
         active = self.active.get()
         if active:
-            db, _, _ = active
+            db, _current, _records, snapshots = active
+            if module in snapshots:
+                return snapshots[module]
             return self.read(db, module)
         return self.cross_read(module)
 

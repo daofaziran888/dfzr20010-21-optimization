@@ -71,6 +71,22 @@ class ProtestService(BaseModuleService):
             if "申诉驳回" in arbitration or "维持" in arbitration:
                 self._unfreeze_scores(match_name, protest_id)
 
+        if action == "提交确认":
+            # 申诉立案：把该场次所有在途赛后更正挂到原争议，暂停复核
+            match_name = (entry.get("争议场次") or "").strip()
+            protest_id = str(entry.get("id", entry_id))
+            with store.edit("score_correction"):
+                for c in store.rows("score_correction"):
+                    if ((c.get("对应场次") or "").strip() != match_name
+                            or c.get("status") in ("已确认", "已撤回")
+                            or c.get("被取代")):
+                        continue
+                    c["争议编号"] = protest_id
+                    c["abnormal"] = True
+                    c["备注说明"] = (
+                        f"争议「{protest_id}」未结，更正保留在原争议中，暂不可复核"
+                    )
+
     def _freeze_scores(self, match_name: str, protest_id: str) -> None:
         """冻结争议场次相关的成绩记录和场次状态。"""
         if not match_name:
@@ -102,6 +118,20 @@ class ProtestService(BaseModuleService):
                     r["abnormal"] = True
                     r["备注说明"] = f"申诉 {protest_id} 成立，排名待重算"
 
+        # 该场次的赛后更正保留在原争议中，凭争议编号挂起，暂不可复核
+        with store.edit("score_correction"):
+            corrections = store.rows("score_correction")
+            for c in corrections:
+                if (c.get("对应场次") or "").strip() != match_name:
+                    continue
+                if c.get("status") in ("已确认", "已撤回"):
+                    continue
+                c["争议编号"] = protest_id
+                c["abnormal"] = True
+                c["备注说明"] = (
+                    f"争议「{protest_id}」未结，更正保留在原争议中，暂不可复核"
+                )
+
     def _unfreeze_scores(self, match_name: str, protest_id: str) -> None:
         """解冻：申诉驳回后恢复成绩和场次状态。"""
         if not match_name:
@@ -132,3 +162,16 @@ class ProtestService(BaseModuleService):
                 if (r.get("计算依据") or "").strip() == match_name:
                     r["abnormal"] = False
                     r["备注说明"] = "申诉驳回，排名已恢复"
+
+        # 争议结案后解除更正挂起，使其重新进入可处理队列
+        with store.edit("score_correction"):
+            corrections = store.rows("score_correction")
+            for c in corrections:
+                if (c.get("对应场次") or "").strip() != match_name:
+                    continue
+                if str(c.get("争议编号") or "") != str(protest_id):
+                    continue
+                c["争议编号"] = ""
+                if not c.get("被取代"):
+                    c["abnormal"] = False
+                c["备注说明"] = f"争议「{protest_id}」已结案，更正恢复可复核"
